@@ -235,10 +235,12 @@ class MaxAdapter(BasePlatformAdapter):
             source=source,
             message_id=mapped.message_id,
             raw_message=mapped.raw_update,
-            metadata={"edited": mapped.edited},
             media_urls=media_urls,
             media_types=media_types,
         )
+        # Hermes rejects custom native metadata. Older gateways lack edit_revision.
+        if mapped.edited and hasattr(event, "edit_revision"):
+            event.edit_revision = event_fingerprint(update)
         await self.handle_message(event)
         if update.get("update_type") == "message_callback" and self._client is not None:
             callback_id = str(callback.get("callback_id") or callback.get("id") or "")

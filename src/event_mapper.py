@@ -51,6 +51,9 @@ def map_update(update: dict[str, Any]) -> InboundEvent | None:
     callback = update.get("callback") or update.get("message_callback") or {}
     user = callback.get("user") or message.get("sender") or update.get("user") or {}
     body = message.get("body") or {}
+    message_id = message.get("message_id")
+    if kind in {"message_created", "message_edited"}:
+        message_id = body.get("mid") or message_id
     recipient = message.get("recipient") or {}
     chat_id = str(update.get("chat_id") or body.get("chat_id") or "")
     is_channel = bool(update.get("is_channel") or recipient.get("is_channel"))
@@ -97,7 +100,7 @@ def map_update(update: dict[str, Any]) -> InboundEvent | None:
         chat_id,
         chat_type,
         user_id,
-        message.get("message_id"),
+        message_id,
         kind == "message_edited",
     )
     return InboundEvent(
@@ -106,7 +109,7 @@ def map_update(update: dict[str, Any]) -> InboundEvent | None:
         chat_type,
         user_id,
         user_name,
-        str(message.get("message_id") or "") or None,
+        str(message_id or "") or None,
         update,
         kind == "message_edited",
     )
