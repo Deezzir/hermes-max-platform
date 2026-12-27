@@ -116,7 +116,7 @@ class MaxClient:
         if attachments:
             body["attachments"] = attachments
         if reply_to:
-            body["link"] = {"type": "reply", "message_id": reply_to}
+            body["link"] = {"type": "reply", "mid": reply_to}
         data = await self._request("POST", "/messages", params=params, json=body)
         message = cast(dict[str, Any], data.get("message", data))
         if "message_id" not in message:
