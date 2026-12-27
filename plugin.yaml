@@ -1,7 +1,7 @@
 name: max-platform
 label: MAX
 kind: platform
-version: 0.1.1
+version: 0.1.2
 description: "MAX Messenger plugin for Hermes Agent: webhook gateway for MAX chatbots."
 author: Deezzir
 requires_env:

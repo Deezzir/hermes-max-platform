@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,11 +23,11 @@ class InboundEvent:
 _BUTTON_FIELDS = {
     "callback": ("payload",),
     "link": ("url",),
-    "message": ("payload",),
+    "message": (),
     "clipboard": ("payload",),
     "request_contact": (),
     "request_geo_location": (),
-    "open_app": ("url",),
+    "open_app": (),
 }
 _THREE_BUTTON_TYPES = {"link", "open_app", "request_contact", "request_geo_location"}
 
@@ -49,20 +50,34 @@ def map_update(update: dict[str, Any]) -> InboundEvent | None:
     kind = update.get("update_type")
     message = _message(update)
     callback = update.get("callback") or update.get("message_callback") or {}
-    user = callback.get("user") or message.get("sender") or update.get("user") or {}
+    if kind == "message_callback":
+        user = callback.get("user") or update.get("user") or {}
+    else:
+        user = message.get("sender") or update.get("user") or {}
     body = message.get("body") or {}
+    message_id = message.get("message_id")
+    if kind in {"message_created", "message_edited"}:
+        message_id = body.get("mid") or message_id
     recipient = message.get("recipient") or {}
     chat_id = str(update.get("chat_id") or body.get("chat_id") or "")
-    is_channel = bool(update.get("is_channel") or recipient.get("is_channel"))
-    chat_type = "channel" if is_channel else "dm"
+    recipient_type = recipient.get("chat_type") or recipient.get("type")
+    is_channel = (
+        recipient_type == "channel" or update.get("is_channel") or recipient.get("is_channel")
+    )
     recipient_chat_id = str(recipient.get("chat_id") or "")
-    if not is_channel and (recipient.get("type") == "chat" or recipient_chat_id.startswith("-")):
-        chat_type = "group"
-        chat_id = recipient_chat_id
     user_id = str(user.get("user_id") or "")
-    if chat_type == "dm":
+    if (
+        is_channel
+        or recipient_type == "chat"
+        or (not recipient_type and recipient_chat_id.startswith("-"))
+    ):
+        chat_type = "channel" if is_channel else "group"
+        chat_id = recipient_chat_id or chat_id
+    else:
+        chat_type = "dm"
         chat_id = user_id
-    user_name = str(user.get("name") or user_id)
+    full_name = " ".join(str(user[key]) for key in ("first_name", "last_name") if user.get(key))
+    user_name = full_name or str(user.get("name") or user_id)
     logger.debug(
         "MAX mapping update_type=%s top_level_chat_id=%s body_chat_id=%s "
         "recipient_chat_id=%s recipient_type=%s is_channel=%s sender_user_id=%s "
@@ -71,8 +86,8 @@ def map_update(update: dict[str, Any]) -> InboundEvent | None:
         update.get("chat_id"),
         body.get("chat_id"),
         recipient.get("chat_id"),
-        recipient.get("type"),
-        is_channel,
+        recipient_type,
+        chat_type == "channel",
         user_id,
         chat_id,
         chat_type,
@@ -90,6 +105,7 @@ def map_update(update: dict[str, Any]) -> InboundEvent | None:
         return None
     if not chat_id:
         logger.warning("MAX mapped update without a chat_id update_type=%s", kind)
+        return None
     logger.debug(
         "MAX mapped update_type=%s chat_id=%s chat_type=%s sender_user_id=%s "
         "message_id=%s edited=%s",
@@ -97,7 +113,7 @@ def map_update(update: dict[str, Any]) -> InboundEvent | None:
         chat_id,
         chat_type,
         user_id,
-        message.get("message_id"),
+        message_id,
         kind == "message_edited",
     )
     return InboundEvent(
@@ -106,7 +122,7 @@ def map_update(update: dict[str, Any]) -> InboundEvent | None:
         chat_type,
         user_id,
         user_name,
-        str(message.get("message_id") or "") or None,
+        str(message_id or "") or None,
         update,
         kind == "message_edited",
     )
@@ -118,8 +134,8 @@ def event_fingerprint(update: dict[str, Any]) -> str:
 
 
 def build_keyboard(rows: list[list[dict[str, Any]]]) -> dict[str, Any]:
-    if len(rows) > 30:
-        raise ValueError("MAX keyboards support at most 30 rows")
+    if not 1 <= len(rows) <= 30:
+        raise ValueError("MAX keyboards require 1 to 30 rows")
     rendered = []
     for row in rows:
         if not row or len(row) > 7:
@@ -130,10 +146,23 @@ def build_keyboard(rows: list[list[dict[str, Any]]]) -> dict[str, Any]:
         result = []
         for button in row:
             button_type = button.get("type")
-            if button_type not in _BUTTON_FIELDS or not button.get("text"):
-                raise ValueError("button type and text are required")
+            text = button.get("text")
+            if (
+                button_type not in _BUTTON_FIELDS
+                or not isinstance(text, str)
+                or not 1 <= len(text) <= 128
+            ):
+                raise ValueError("MAX buttons require a valid type and 1 to 128 characters of text")
+            if button_type == "open_app":
+                if not button.get("web_app"):
+                    raise ValueError("open_app requires web_app")
+                payload = button.get("payload", "")
+                if not isinstance(payload, str) or not re.fullmatch(r"[\w-]{0,512}", payload):
+                    raise ValueError("Invalid open_app payload")
             for field in _BUTTON_FIELDS[button_type]:
-                if not button.get(field):
+                value = button.get(field)
+                limit = 2048 if field == "url" else 1024
+                if not isinstance(value, str) or not 1 <= len(value) <= limit:
                     raise ValueError(f"{button_type} button requires {field}")
             result.append(dict(button))
         rendered.append(result)

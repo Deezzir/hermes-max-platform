@@ -65,7 +65,7 @@ MAX_ALLOWED_USERS=123456789,987654321
 | --- | --- |
 | `MAX_BOT_TOKEN` | Токен Bot API MAX. |
 | `MAX_WEBHOOK_URL` | Публичный HTTPS URL, который регистрируется в MAX. |
-| `MAX_WEBHOOK_SECRET` | Секрет для заголовка `X-Max-Bot-Api-Secret`. |
+| `MAX_WEBHOOK_SECRET` | Секрет для `X-Max-Bot-Api-Secret`: 5–256 символов (латинские буквы, цифры, `_` или `-`). |
 | `MAX_ALLOWED_USERS` | Разрешенные MAX user ID через запятую. |
 
 Необязательные переменные:
