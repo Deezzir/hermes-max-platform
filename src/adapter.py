@@ -8,6 +8,7 @@ import os
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from importlib import import_module
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -66,7 +67,7 @@ class MaxAdapter(BasePlatformAdapter):
         self._client: MaxClient | Any | None = None
         self._chat_types: OrderedDict[str, str] = OrderedDict()
         self._send_locks: dict[str, asyncio.Lock] = {}
-        self._last_send: dict[str, float] = {}
+        self._last_operation: dict[tuple[str, str], float] = {}
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._token_lock_held = False
@@ -107,7 +108,7 @@ class MaxAdapter(BasePlatformAdapter):
                 self._webhook_secret,
                 ["message_created", "message_edited", "message_callback", "bot_started"],
             )
-            logger.info("MAX webhook subscription registered url=%s", self._webhook_url)
+            logger.info("MAX webhook subscription registered")
             await self._register_commands()
         except Exception as exc:
             logger.exception("MAX connection failed")
@@ -133,9 +134,10 @@ class MaxAdapter(BasePlatformAdapter):
             await self._client.close()
             self._client = None
         if self._token_lock_held:
-            from gateway.status import release_scoped_lock
-
-            release_scoped_lock("max", self._token)
+            status = import_module("gateway.status")
+            if not hasattr(status, "release_scoped_lock"):
+                status = import_module("gateway.status_scoped_locks")
+            status.release_scoped_lock("max", self._token)
             self._token_lock_held = False
         self._mark_disconnected()
         logger.info("MAX adapter disconnected")
@@ -151,7 +153,11 @@ class MaxAdapter(BasePlatformAdapter):
 
     async def _handle_webhook(self, request: web.Request) -> web.Response:
         supplied = request.headers.get("X-Max-Bot-Api-Secret", "")
-        if not self._webhook_secret or not hmac.compare_digest(supplied, self._webhook_secret):
+        if (
+            not supplied.isascii()
+            or not self._webhook_secret
+            or not hmac.compare_digest(supplied, self._webhook_secret)
+        ):
             return web.Response(status=401, text="invalid webhook secret")
         try:
             update = await request.json()
@@ -210,8 +216,20 @@ class MaxAdapter(BasePlatformAdapter):
             text = text.replace(f"@{self._bot_username}", "").strip()
         callback = update.get("callback") or update.get("message_callback") or {}
         if update.get("update_type") == "message_callback":
+            await self._pace(mapped.chat_id, "answer")
+            callback_id = str(callback.get("callback_id") or callback.get("id") or "")
+            if not callback_id:
+                return
+            if update.get("message") is None and self._client is not None:
+                await self._client.answer_callback(callback_id, "This control has expired")
+                return
             if await self._handle_interactive_callback(mapped, callback):
                 return
+            if self._client is not None:
+                try:
+                    await self._client.answer_callback(callback_id)
+                except RuntimeError:
+                    logger.warning("MAX callback acknowledgement failed")
         logger.info(
             "MAX dispatching update_type=%s chat_id=%s user_id=%s",
             update.get("update_type", "unknown"),
@@ -242,13 +260,6 @@ class MaxAdapter(BasePlatformAdapter):
         if mapped.edited and hasattr(event, "edit_revision"):
             event.edit_revision = event_fingerprint(update)
         await self.handle_message(event)
-        if update.get("update_type") == "message_callback" and self._client is not None:
-            callback_id = str(callback.get("callback_id") or callback.get("id") or "")
-            if callback_id:
-                try:
-                    await self._client.answer_callback(callback_id)
-                except RuntimeError:
-                    logger.warning("MAX callback acknowledgement failed")
 
     async def _inbound_media(self, update: dict[str, Any]) -> tuple[list[str], list[str]]:
         if self._client is None:
@@ -278,9 +289,8 @@ class MaxAdapter(BasePlatformAdapter):
                 elif kind in {"audio", "voice"} and content_type.startswith("audio/"):
                     cached = cache_audio_from_bytes(data, extension)
                 elif kind in {"file", "document"}:
-                    name = str(
-                        payload.get("filename") or Path(urlparse(url).path).name or "document"
-                    )
+                    filename = attachment.get("filename") or payload.get("filename")
+                    name = Path(str(filename or urlparse(url).path)).name or "document"
                     cached = cache_document_from_bytes(data, name)
                 else:
                     continue
@@ -300,11 +310,17 @@ class MaxAdapter(BasePlatformAdapter):
             _resolve_config_gates,
         )
 
-        commands = [
-            {"name": command.name, "description": command.description[:128]}
-            for command in COMMAND_REGISTRY
-            if _is_gateway_available(command, _resolve_config_gates())
-        ][:_MAX_COMMAND_LIMIT]
+        gates = _resolve_config_gates()
+        commands = []
+        for command in COMMAND_REGISTRY:
+            if not 1 <= len(command.name) <= 64 or not _is_gateway_available(command, gates):
+                continue
+            item = {"name": command.name}
+            if command.description:
+                item["description"] = command.description[:128]
+            commands.append(item)
+            if len(commands) == _MAX_COMMAND_LIMIT:
+                break
         await self._client.set_commands(commands)
         logger.info("MAX command menu registered commands=%s", len(commands))
 
@@ -331,22 +347,32 @@ class MaxAdapter(BasePlatformAdapter):
             if mapped.user_id not in self._allowed_users:
                 await self._client.answer_callback(callback_id, "Not authorized")
                 return True
-            prefix, interaction_id, value = payload.split(":", 2)
-            if prefix != "hermes":
+            if not payload.startswith("hermes:"):
                 return False
-            state = self._interactive.pop(interaction_id, None)
-            if state is None or state[0] != mapped.chat_id or state[1] not in {"", mapped.user_id}:
+            _, interaction_id, value = payload.split(":", 2)
+            state = self._interactive.get(interaction_id)
+            message = mapped.raw_update.get("message") or {}
+            original_id = (message.get("body") or {}).get("mid") or message.get("message_id")
+            if (
+                state is None
+                or state[0] != mapped.chat_id
+                or state[1] not in {"", mapped.user_id}
+                or (original_id and state[2] != str(original_id))
+            ):
                 await self._client.answer_callback(callback_id, "This control has expired")
                 return True
+            del self._interactive[interaction_id]
             result = await state[3](value)
             await self._client.answer_callback(callback_id)
+            callback_id = ""
             if result:
                 if state[2]:
+                    await self._pace(mapped.chat_id, "edit")
                     await self._client.edit_message(state[2], result, [])
                 else:
                     await self.send(mapped.chat_id, result)
             return True
-        except (ValueError, RuntimeError):
+        except (ValueError, RuntimeError, IndexError):
             logger.exception("MAX interactive callback failed")
             if callback_id:
                 try:
@@ -379,13 +405,20 @@ class MaxAdapter(BasePlatformAdapter):
 
         interaction_id = self._next_interaction(chat_id, None, handler, user_id)
         rows = [
-            [{"type": "callback", "text": label, "payload": f"hermes:{interaction_id}:{value}"}]
+            [
+                {
+                    "type": "callback",
+                    "text": label[:128],
+                    "payload": f"hermes:{interaction_id}:{value}",
+                }
+            ]
             for label, value in buttons
         ]
         if message_id and self._client is not None:
             try:
+                await self._pace(chat_id, "edit")
                 await self._client.edit_message(message_id, text, [build_keyboard(rows)])
-            except RuntimeError as exc:
+            except (RuntimeError, ValueError) as exc:
                 self._interactive.pop(interaction_id, None)
                 return SendResult(success=False, error=str(exc))
             result = SendResult(success=True, message_id=message_id)
@@ -417,12 +450,12 @@ class MaxAdapter(BasePlatformAdapter):
             return await self.send(chat_id, question, metadata=metadata)
 
         async def resolve(value: str) -> str:
-            from tools.clarify_gateway import mark_awaiting_text, resolve_gateway_clarify
+            clarify = import_module("tools.clarify_gateway")
 
             if value == "other":
-                mark_awaiting_text(clarify_id)
+                clarify.mark_awaiting_text(clarify_id)
                 return "Type your answer."
-            resolve_gateway_clarify(clarify_id, str(choices[int(value)]))
+            clarify.resolve_gateway_clarify(clarify_id, str(choices[int(value)]))
             return "Selection received."
 
         labels = [(str(choice), str(index)) for index, choice in enumerate(choices)]
@@ -446,9 +479,8 @@ class MaxAdapter(BasePlatformAdapter):
         metadata: dict[str, Any] | None = None,
     ) -> SendResult:
         async def resolve(choice: str) -> str:
-            from tools.slash_confirm import resolve as resolve_confirm
-
-            result = await resolve_confirm(session_key, confirm_id, choice)
+            confirm = import_module("tools.slash_confirm")
+            result = await confirm.resolve(session_key, confirm_id, choice)
             return str(result or "This confirmation has expired.")
 
         return await self._send_interaction(
@@ -464,22 +496,35 @@ class MaxAdapter(BasePlatformAdapter):
         chat_id: str,
         command: str,
         session_key: str,
-        description: str = "dangerous command",
+        description: str | None = "dangerous command",
         metadata: dict[str, Any] | None = None,
         allow_permanent: bool = True,
         allow_session: bool = True,
         smart_denied: bool = False,
+        request_id: str | None = None,
     ) -> SendResult:
-        async def resolve(choice: str) -> str:
-            from tools.approval import resolve_gateway_approval
+        if request_id:
+            return await super().send_exec_approval(
+                chat_id,
+                command,
+                session_key,
+                description,
+                metadata,
+                allow_permanent,
+                allow_session,
+                smart_denied,
+                request_id,
+            )
 
-            resolved = resolve_gateway_approval(session_key, choice)
+        async def resolve(choice: str) -> str:
+            approval = import_module("tools.approval")
+            resolved = approval.resolve_gateway_approval(session_key, choice)
             return "Approval received." if resolved else "This approval has expired."
 
         buttons = [("Allow once", "once"), ("Deny", "deny")]
         if allow_session and not smart_denied:
             buttons.insert(1, ("Allow session", "session"))
-        if allow_permanent and not smart_denied:
+        if allow_permanent and allow_session and not smart_denied:
             buttons.insert(-1, ("Always allow", "always"))
         return await self._send_interaction(
             chat_id,
@@ -487,6 +532,32 @@ class MaxAdapter(BasePlatformAdapter):
             buttons,
             resolve,
             user_id=self._interaction_user_id(session_key, chat_id),
+        )
+
+    async def _send_exec_approval_prompt(self, prompt: Any) -> SendResult:
+        from approval.gate import resolve_gateway_approval_card
+
+        user_id = self._interaction_user_id(prompt.session_key, prompt.chat_id)
+        if self._chat_types.get(prompt.chat_id) == "dm":
+            user_id = prompt.chat_id
+        if not user_id or not prompt.request_id:
+            return SendResult(success=False, error="MAX approval needs a user and request ID")
+        buttons = [(label, choice) for label, choice, _ in prompt.actions]
+
+        async def resolve(choice: str) -> str:
+            if choice not in {value for _, value in buttons}:
+                return "Invalid approval choice."
+            resolved = resolve_gateway_approval_card(
+                prompt.session_key,
+                choice,
+                prompt.request_id,
+                actor_id=user_id,
+                extra=self.config.extra,
+            )
+            return "Approval received." if resolved else "This approval has expired."
+
+        return await self._send_interaction(
+            prompt.chat_id, prompt.text, buttons, resolve, user_id=user_id
         )
 
     async def send_update_prompt(
@@ -652,6 +723,13 @@ class MaxAdapter(BasePlatformAdapter):
             True,
         )
 
+    async def _pace(self, chat_id: str, operation: str) -> None:
+        # MAX allows two sends, edits and callback answers per second per chat.
+        key = (chat_id, operation)
+        while (delay := self._last_operation.get(key, 0) + 0.5 - time.monotonic()) > 0:
+            await asyncio.sleep(delay)
+        self._last_operation[key] = time.monotonic()
+
     async def send(
         self,
         chat_id: str,
@@ -671,13 +749,12 @@ class MaxAdapter(BasePlatformAdapter):
         lock = self._send_locks.setdefault(chat_id, asyncio.Lock())
         message_id = None
         async with lock:
-            for chunk in self._split_text(content):
-                delay = 0.5 - (time.monotonic() - self._last_send.get(chat_id, 0.0))
-                if delay > 0:
-                    await asyncio.sleep(delay)
+            chunks = self._split_text(content)
+            for index, chunk in enumerate(chunks):
+                await self._pace(chat_id, "send")
                 kwargs: dict[str, Any] = {
                     "text": chunk,
-                    "attachments": attachments,
+                    "attachments": attachments if index == len(chunks) - 1 else None,
                     "reply_to": reply_to,
                 }
                 if self._chat_types.get(chat_id) == "dm":
@@ -686,10 +763,9 @@ class MaxAdapter(BasePlatformAdapter):
                     kwargs["chat_id"] = chat_id
                 try:
                     response = await self._client.send_message(**kwargs)
-                except RuntimeError as exc:
+                except (RuntimeError, ValueError) as exc:
                     logger.exception("MAX send message failed chat_id=%s", chat_id)
                     return SendResult(success=False, error=str(exc))
-                self._last_send[chat_id] = time.monotonic()
                 message_id = response.get("message_id")
                 logger.info("MAX sent message chat_id=%s message_id=%s", chat_id, message_id)
         return SendResult(success=True, message_id=message_id)
@@ -706,9 +782,10 @@ class MaxAdapter(BasePlatformAdapter):
         message_id = self._status_messages.get(key)
         if message_id and self._client is not None:
             try:
+                await self._pace(chat_id, "edit")
                 await self._client.edit_message(message_id, content)
                 return SendResult(success=True, message_id=message_id)
-            except RuntimeError:
+            except (RuntimeError, ValueError):
                 self._status_messages.pop(key, None)
         result = await self.send(chat_id, content, metadata=metadata)
         if result.success and result.message_id:
@@ -723,35 +800,52 @@ class MaxAdapter(BasePlatformAdapter):
         return {"name": chat_id, "type": self._chat_types.get(chat_id, "dm")}
 
     async def send_image_file(
-        self, chat_id: str, image_path: str, caption: str = "", **kwargs: Any
+        self,
+        chat_id: str,
+        image_path: str,
+        caption: str | None = None,
+        reply_to: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> SendResult:
-        return await self._send_file(
-            chat_id, Path(image_path), "image", caption, kwargs.get("reply_to")
-        )
+        return await self._send_file(chat_id, Path(image_path), "image", caption, reply_to)
 
     async def send_voice(
-        self, chat_id: str, audio_path: str, caption: str = "", **kwargs: Any
+        self,
+        chat_id: str,
+        audio_path: str,
+        caption: str | None = None,
+        reply_to: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> SendResult:
-        return await self._send_file(
-            chat_id, Path(audio_path), "audio", caption, kwargs.get("reply_to")
-        )
+        return await self._send_file(chat_id, Path(audio_path), "audio", caption, reply_to)
 
     async def send_video(
-        self, chat_id: str, video_path: str, caption: str = "", **kwargs: Any
+        self,
+        chat_id: str,
+        video_path: str,
+        caption: str | None = None,
+        reply_to: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> SendResult:
-        return await self._send_file(
-            chat_id, Path(video_path), "video", caption, kwargs.get("reply_to")
-        )
+        return await self._send_file(chat_id, Path(video_path), "video", caption, reply_to)
 
     async def send_document(
-        self, chat_id: str, file_path: str, caption: str = "", **kwargs: Any
+        self,
+        chat_id: str,
+        file_path: str,
+        caption: str | None = None,
+        file_name: str | None = None,
+        reply_to: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> SendResult:
-        return await self._send_file(
-            chat_id, Path(file_path), "file", caption, kwargs.get("reply_to")
-        )
+        return await self._send_file(chat_id, Path(file_path), "file", caption, reply_to)
 
     async def _send_file(
-        self, chat_id: str, path: Path, media_type: str, caption: str, reply_to: str | None
+        self, chat_id: str, path: Path, media_type: str, caption: str | None, reply_to: str | None
     ) -> SendResult:
         if self._client is None:
             return SendResult(success=False, error="MAX adapter is not connected")
@@ -766,7 +860,9 @@ class MaxAdapter(BasePlatformAdapter):
                 kwargs["user_id"] = chat_id
             else:
                 kwargs["chat_id"] = chat_id
-            response = await self._client.send_message(**kwargs)
+            async with self._send_locks.setdefault(chat_id, asyncio.Lock()):
+                await self._pace(chat_id, "send")
+                response = await self._client.send_message(**kwargs)
         except (OSError, ValueError, RuntimeError) as exc:
             logger.exception("MAX send %s failed chat_id=%s", media_type, chat_id)
             return SendResult(success=False, error=str(exc))
@@ -826,7 +922,7 @@ async def _standalone_send(
     message: str,
     *,
     thread_id: str | None = None,
-    media_files: list[str] | None = None,
+    media_files: list[str | tuple[str, bool]] | None = None,
     force_document: bool = False,
 ) -> dict[str, Any]:
     extra = getattr(pconfig, "extra", {}) or {}
@@ -835,15 +931,27 @@ async def _standalone_send(
         return {"error": "MAX_BOT_TOKEN is not configured"}
     client = MaxClient(token)
     try:
-        attachments = []
-        for file_name in media_files or []:
+        batches: list[list[dict[str, Any]]] = [[]]
+        for media in media_files or []:
+            file_name, voice = media if isinstance(media, tuple) else (media, False)
             path = Path(file_name)
-            media_type = "file" if force_document else _media_type(path)
+            media_type = "file" if force_document else "audio" if voice else _media_type(path)
             payload = await client.upload_file(path, media_type)
-            attachments.append({"type": media_type, "payload": payload})
-        result = await client.send_message(
-            chat_id=chat_id, text=message, attachments=attachments or None
-        )
+            # Only images and videos can share a media album.
+            batch = batches[-1]
+            if batch and (
+                len(batch) == 12
+                or media_type in {"file", "audio"}
+                or batch[0]["type"] in {"file", "audio"}
+            ):
+                batches.append([])
+            batches[-1].append({"type": media_type, "payload": payload})
+        for index, batch in enumerate(batches):
+            if index:
+                await asyncio.sleep(0.5)
+            result = await client.send_message(
+                chat_id=chat_id, text=message if not index else None, attachments=batch or None
+            )
         return {"success": True, "message_id": result.get("message_id")}
     except (OSError, RuntimeError, ValueError) as exc:
         return {"error": str(exc)}

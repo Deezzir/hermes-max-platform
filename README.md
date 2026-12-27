@@ -68,7 +68,7 @@ Required variables:
 | --- | --- |
 | `MAX_BOT_TOKEN` | MAX Bot API token. |
 | `MAX_WEBHOOK_URL` | Public HTTPS URL registered with MAX. |
-| `MAX_WEBHOOK_SECRET` | Secret for the `X-Max-Bot-Api-Secret` header. |
+| `MAX_WEBHOOK_SECRET` | Secret for `X-Max-Bot-Api-Secret`: 5–256 ASCII letters, digits, `_` or `-`. |
 | `MAX_ALLOWED_USERS` | Comma-separated allowed MAX user IDs. |
 
 Optional variables:
